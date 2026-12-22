@@ -44,6 +44,8 @@ const (
 // https://www.jsonrpc.org/historical/json-rpc-over-http.html#id13
 var acceptedContentTypes = []string{contentType, "application/json-rpc", "application/jsonrequest"}
 
+var errResponseIDMismatch = errors.New("JSON-RPC response ID does not match request")
+
 type httpConn struct {
 	client    *http.Client
 	url       string
@@ -209,6 +211,17 @@ func (c *Client) sendHTTP(ctx context.Context, op *requestOp, msg *jsonrpcMessag
 		return err
 	}
 	resp.dropNullError()
+	if !bytes.Equal(resp.ID, msg.ID) {
+		// A server unable to read the request ID can report a parse error
+		// or invalid request with a null ID (JSON-RPC 2.0, section 5).
+		if bytes.Equal(resp.ID, null) && resp.Error != nil && resp.Result == nil {
+			rpcErr := resp.decodeError()
+			if rpcErr.Code == -32700 || rpcErr.Code == -32600 {
+				return rpcErr
+			}
+		}
+		return errResponseIDMismatch
+	}
 	op.resp <- batch[:]
 	return nil
 }
