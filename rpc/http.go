@@ -182,8 +182,12 @@ func newClientTransportHTTP(endpoint string, cfg *clientConfig) reconnectFunc {
 // ensuring the whole body is read before being closed.
 // See https://blog.cloudflare.com/go-and-enhance-your-calm/#reading-bodies-in-go-can-be-unintuitive
 func cleanlyCloseBody(body io.ReadCloser) error {
-	io.Copy(io.Discard, body)
-	return body.Close()
+	_, readErr := io.Copy(io.Discard, body)
+	closeErr := body.Close()
+	if readErr != nil {
+		return readErr
+	}
+	return closeErr
 }
 
 func (c *Client) sendHTTP(ctx context.Context, op *requestOp, msg *jsonrpcMessage) error {
@@ -191,6 +195,11 @@ func (c *Client) sendHTTP(ctx context.Context, op *requestOp, msg *jsonrpcMessag
 	respBody, err := hc.doRequest(ctx, appendMessage(nil, msg))
 	if err != nil {
 		return err
+	}
+	// Notifications have no response channel. Drain the HTTP body without
+	// decoding or delivering a JSON-RPC reply, even if the server sent one.
+	if msg.ID == nil {
+		return cleanlyCloseBody(respBody)
 	}
 	defer cleanlyCloseBody(respBody)
 

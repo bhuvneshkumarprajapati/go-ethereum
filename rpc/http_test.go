@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func confirmStatusCode(t *testing.T, got, want int) {
@@ -143,6 +144,80 @@ func TestHTTPRespBodyUnlimited(t *testing.T) {
 	}
 	if len(r) != respLength {
 		t.Fatalf("response has wrong length %d, want %d", len(r), respLength)
+	}
+}
+
+func TestHTTPNotify(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"empty", http.StatusOK, ""},
+		{"no content", http.StatusNoContent, ""},
+		{"unexpected reply", http.StatusOK, `{"jsonrpc":"2.0","id":null,"result":true}`},
+		{"http error", http.StatusServiceUnavailable, "unavailable"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var msg jsonrpcMessage
+				if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+					t.Error(err)
+				} else if !msg.isNotification() || msg.Method != "test_notify" {
+					t.Errorf("invalid notification: %+v", msg)
+				}
+				w.WriteHeader(test.status)
+				if test.body != "" {
+					io.WriteString(w, test.body)
+				}
+			}))
+			defer ts.Close()
+
+			c, err := DialHTTP(ts.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+
+			// An unexpected JSON reply must not block on a missing response channel.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- c.Notify(ctx, "test_notify") }()
+			select {
+			case <-ctx.Done():
+				t.Fatal("Notify did not return")
+			case err := <-done:
+				if test.status >= 400 {
+					if e, ok := err.(HTTPError); !ok || e.StatusCode != test.status || string(e.Body) != test.body {
+						t.Fatalf("unexpected HTTP error: %v", err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestHTTPNotifyTruncatedBody(t *testing.T) {
+	t.Parallel()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		io.WriteString(w, "short")
+	}))
+	defer ts.Close()
+
+	c, err := DialHTTP(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Notify(t.Context(), "test_notify"); err != io.ErrUnexpectedEOF {
+		t.Fatalf("Notify returned %v, want %v", err, io.ErrUnexpectedEOF)
 	}
 }
 
