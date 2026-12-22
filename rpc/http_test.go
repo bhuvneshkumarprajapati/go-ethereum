@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -144,6 +145,58 @@ func TestHTTPRespBodyUnlimited(t *testing.T) {
 	}
 	if len(r) != respLength {
 		t.Fatalf("response has wrong length %d, want %d", len(r), respLength)
+	}
+}
+
+func TestHTTPResponseID(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name      string
+		response  string
+		wantError error
+	}{
+		{"matching", `{"jsonrpc":"2.0","id":$id,"result":42}`, nil},
+		{"different", `{"jsonrpc":"2.0","id":999,"result":42}`, errResponseIDMismatch},
+		{"wrong type", `{"jsonrpc":"2.0","id":"$id","result":42}`, errResponseIDMismatch},
+		{"missing", `{"jsonrpc":"2.0","result":42}`, errResponseIDMismatch},
+		{"null", `{"jsonrpc":"2.0","id":null,"result":42,"error":null}`, errResponseIDMismatch},
+		{"invalid", `{"jsonrpc":"2.0","id":[],"result":42}`, errResponseIDMismatch},
+		{"wrong error", `{"jsonrpc":"2.0","id":999,"error":{"code":-32601,"message":"unknown method"}}`, errResponseIDMismatch},
+		{"null method error", `{"jsonrpc":"2.0","id":null,"error":{"code":-32601}}`, errResponseIDMismatch},
+		{"matching error", `{"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"unknown method"}}`, &jsonError{Code: -32601, Message: "unknown method"}},
+		{"parse error", `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`, &jsonError{Code: -32700, Message: "parse error"}},
+		{"invalid request", `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`, &jsonError{Code: -32600, Message: "invalid request"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req jsonrpcMessage
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				io.WriteString(w, strings.ReplaceAll(test.response, "$id", string(req.ID)))
+			}))
+			defer ts.Close()
+			c, err := DialHTTP(ts.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+
+			result := -1
+			err = c.CallContext(t.Context(), &result, "test_method")
+			if !reflect.DeepEqual(err, test.wantError) {
+				t.Errorf("got error %v, want %v", err, test.wantError)
+			}
+			want := -1
+			if test.wantError == nil {
+				want = 42
+			}
+			if result != want {
+				t.Errorf("got result %d, want %d", result, want)
+			}
+		})
 	}
 }
 
@@ -311,8 +364,12 @@ func TestNewContextWithHeaders(t *testing.T) {
 				t.Errorf("wrong request headers for %s, want: %s, have: %s", key, want, have)
 			}
 		}
-		writer.WriteHeader(http.StatusOK)
-		_, _ = writer.Write([]byte(`{}`))
+		var req jsonrpcMessage
+		if err := json.NewDecoder(request.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		fmt.Fprintf(writer, `{"jsonrpc":"2.0","id":%s}`, req.ID)
 	}))
 	defer server.Close()
 
